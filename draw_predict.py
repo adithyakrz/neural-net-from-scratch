@@ -26,20 +26,62 @@ drawing = False
 last_pos = None
 probs = np.zeros(10)
 has_ink = False
+processed_preview = np.zeros((28, 28), dtype=np.float32)
+
+
+def preprocess_mnist(surface):
+    raw = pygame.surfarray.array3d(surface)[:, :, 0].T.astype(np.float32) / 255.0
+    ys, xs = np.nonzero(raw > 0.05)
+    if len(ys) == 0:
+        return np.zeros((28, 28), dtype=np.float32), False
+
+    crop = raw[ys.min():ys.max() + 1, xs.min():xs.max() + 1]
+    h, w = crop.shape
+    scale = 20.0 / max(h, w)
+    new_w = max(1, int(round(w * scale)))
+    new_h = max(1, int(round(h * scale)))
+
+    crop_uint8 = np.clip(crop * 255.0, 0, 255).astype(np.uint8)
+    rgb_crop = np.stack([crop_uint8.T] * 3, axis=-1)
+    crop_surf = pygame.surfarray.make_surface(rgb_crop)
+    scaled_surf = pygame.transform.smoothscale(crop_surf, (new_w, new_h))
+    scaled_arr = pygame.surfarray.array3d(scaled_surf)[:, :, 0].T.astype(np.float32) / 255.0
+
+    grid = np.zeros((28, 28), dtype=np.float32)
+    top = (28 - new_h) // 2
+    left = (28 - new_w) // 2
+    grid[top:top + new_h, left:left + new_w] = scaled_arr
+
+    total_mass = grid.sum()
+    if total_mass > 0:
+        y_indices, x_indices = np.indices((28, 28))
+        cy = (y_indices * grid).sum() / total_mass
+        cx = (x_indices * grid).sum() / total_mass
+        shift_y = int(round(14.0 - cy))
+        shift_x = int(round(14.0 - cx))
+        grid = np.roll(grid, shift=(shift_y, shift_x), axis=(0, 1))
+        if shift_y > 0:
+            grid[:shift_y, :] = 0.0
+        elif shift_y < 0:
+            grid[shift_y:, :] = 0.0
+        if shift_x > 0:
+            grid[:, :shift_x] = 0.0
+        elif shift_x < 0:
+            grid[:, shift_x:] = 0.0
+
+    return grid, True
 
 
 def predict_canvas():
-    small_surf = pygame.transform.smoothscale(canvas, (28, 28))
-    arr = pygame.surfarray.array3d(small_surf)[:, :, 0].T.astype(np.float32) / 255.0
-
-    if arr.max() < 0.05:
-        return np.zeros(10), False
+    arr, ink_present = preprocess_mnist(canvas)
+    if not ink_present:
+        return np.zeros(10), False, arr
 
     tensor = torch.from_numpy(arr).unsqueeze(0).unsqueeze(0)
     with torch.no_grad():
         logits = model(tensor)
         probabilities = torch.softmax(logits, dim=1).squeeze().numpy()
-    return probabilities, True
+    return probabilities, True, arr
 
 
 running = True
@@ -56,7 +98,7 @@ while running:
         elif event.type == pygame.MOUSEBUTTONUP and event.button == 1:
             drawing = False
             last_pos = None
-            probs, has_ink = predict_canvas()
+            probs, has_ink, processed_preview = predict_canvas()
 
         elif event.type == pygame.MOUSEMOTION and drawing:
             curr_pos = event.pos
@@ -64,17 +106,25 @@ while running:
                 pygame.draw.line(canvas, (255, 255, 255), last_pos, curr_pos, 20)
             pygame.draw.circle(canvas, (255, 255, 255), curr_pos, 10)
             last_pos = curr_pos
-            probs, has_ink = predict_canvas()
+            probs, has_ink, processed_preview = predict_canvas()
 
         elif event.type == pygame.KEYDOWN:
             if event.key in (pygame.K_c, pygame.K_SPACE, pygame.K_BACKSPACE):
                 canvas.fill((0, 0, 0))
                 probs = np.zeros(10)
                 has_ink = False
+                processed_preview = np.zeros((28, 28), dtype=np.float32)
 
     screen.fill((18, 20, 24))
     screen.blit(canvas, (0, 0))
     pygame.draw.rect(screen, (60, 68, 80), (0, 0, CANVAS_SIZE, CANVAS_SIZE), 2)
+
+    if has_ink:
+        prev_u8 = np.clip(processed_preview.T * 255, 0, 255).astype(np.uint8)
+        prev_surf = pygame.surfarray.make_surface(np.stack([prev_u8] * 3, axis=-1))
+        prev_surf = pygame.transform.scale(prev_surf, (56, 56))
+        screen.blit(prev_surf, (CANVAS_SIZE - 64, 8))
+        pygame.draw.rect(screen, (0, 200, 255), (CANVAS_SIZE - 64, 8, 56, 56), 1)
 
     pred_digit = int(np.argmax(probs))
     conf = probs[pred_digit] * 100
